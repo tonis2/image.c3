@@ -1,9 +1,17 @@
 module image::png;
 import image;
 import image::png::chunks;
+import image::png::filters;
 import image::png::zlib;
+import std::compression::deflate;
 import std::hash::crc32;
 import std::io::file;
+
+<* Strategy for choosing each scanline's PNG filter during encoding. *>
+alias FilterStrategy = filters::FilterStrategy;
+
+<* Default deflate level used by `save_bytes` and `save_file`. *>
+const int DEFAULT_COMPRESSION_LEVEL = zlib::DEFAULT_LEVEL;
 
 fn bool is_valid_image(Image* img) @private
 {
@@ -13,20 +21,33 @@ fn bool is_valid_image(Image* img) @private
 }
 
 <*
- Encode an image as PNG (no filtering, single IDAT).
+ Encode an image as a lossless PNG stream (single IDAT).
 
  @param [&in] img : "The image to encode"
+ @param [&inout] allocator : "The allocator for the encoded bytes"
+ @param filter : "Per-scanline filter strategy (ADAPTIVE by default)"
+ @param level : "Deflate compression effort from 1 (fastest) to 9 (smallest)"
+ @require level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL : "Compression level out of range"
 
  @return "The PNG file bytes, owned by `allocator`"
  @return? INVALID_IMAGE_DATA, zlib::compress!
 *>
-fn char[]? save_bytes(Image* img, Allocator allocator = mem)
+fn char[]? save_bytes(
+	Image* img,
+	Allocator allocator = mem,
+	FilterStrategy filter = ADAPTIVE,
+	int level = DEFAULT_COMPRESSION_LEVEL
+)
 {
 	if (!is_valid_image(img)) return INVALID_IMAGE_DATA~;
 
-	char[] filtered = add_filter_bytes(allocator, img);
+	sz bpp = img.bytes_per_pixel();
+	sz scanline_bytes = (sz)img.height * ((sz)img.width * bpp + 1);
+	char[] filtered = alloc::alloc_array(allocator, char, scanline_bytes);
 	defer alloc::free(allocator, filtered);
-	char[] compressed = zlib::compress(allocator, filtered)!;
+	filters::encode_scanlines(img.pixels, filtered, img.width, img.height, bpp, filter);
+
+	char[] compressed = zlib::compress(allocator, filtered, level)!;
 	defer alloc::free(allocator, compressed);
 
 	// Compression, filter and interlace methods stay 0.
@@ -36,7 +57,7 @@ fn char[]? save_bytes(Image* img, Allocator allocator = mem)
 	ihdr[8] = img.bit_depth;
 	ihdr[9] = color_type_of(img.format);
 
-	char[] output = alloc::new_array(allocator, char, 8 + (12 + ihdr.len) + (12 + compressed.len) + 12);
+	char[] output = alloc::alloc_array(allocator, char, 8 + (12 + ihdr.len) + (12 + compressed.len) + 12);
 	output[:8] = chunks::PNG_SIGNATURE[..];
 	sz pos = 8;
 	pos += write_chunk(output[pos..], "IHDR", ihdr[..]);
@@ -49,19 +70,61 @@ fn char[]? save_bytes(Image* img, Allocator allocator = mem)
  Encode an image as PNG and write it to `path`.
 
  @param [&in] img : "The image to encode"
+ @param path : "Destination file path"
+ @param [&inout] allocator : "Temporary allocator for the encoded bytes"
+ @param filter : "Per-scanline filter strategy (ADAPTIVE by default)"
+ @param level : "Deflate compression effort from 1 (fastest) to 9 (smallest)"
+ @require level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL : "Compression level out of range"
 
  @return? save_bytes!, file::save!
 *>
-fn void? save_file(Image* img, String path, Allocator allocator = mem)
+fn void? save_file(
+	Image* img,
+	String path,
+	Allocator allocator = mem,
+	FilterStrategy filter = ADAPTIVE,
+	int level = DEFAULT_COMPRESSION_LEVEL
+)
 {
-	char[] data = save_bytes(img, allocator)!;
+	char[] data = save_bytes(img, allocator, filter, level)!;
 	defer alloc::free(allocator, data);
 	file::save(path, data)!;
 }
 
-fn char[]? tsave_bytes(Image* img) => save_bytes(img, tmem);
+<*
+ Encode an image as PNG into temp memory.
 
-fn void? tsave_file(Image* img, String path) => save_file(img, path, tmem);
+ @param [&in] img : "The image to encode"
+ @param filter : "Per-scanline filter strategy (ADAPTIVE by default)"
+ @param level : "Deflate compression effort from 1 (fastest) to 9 (smallest)"
+ @require level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL : "Compression level out of range"
+
+ @return "The PNG file bytes, owned by `tmem`"
+ @return? save_bytes!
+*>
+fn char[]? tsave_bytes(
+	Image* img,
+	FilterStrategy filter = ADAPTIVE,
+	int level = DEFAULT_COMPRESSION_LEVEL
+) => save_bytes(img, tmem, filter, level);
+
+<*
+ Encode an image as PNG using temp memory and write it to `path`.
+
+ @param [&in] img : "The image to encode"
+ @param path : "Destination file path"
+ @param filter : "Per-scanline filter strategy (ADAPTIVE by default)"
+ @param level : "Deflate compression effort from 1 (fastest) to 9 (smallest)"
+ @require level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL : "Compression level out of range"
+
+ @return? save_file!
+*>
+fn void? tsave_file(
+	Image* img,
+	String path,
+	FilterStrategy filter = ADAPTIVE,
+	int level = DEFAULT_COMPRESSION_LEVEL
+) => save_file(img, path, tmem, filter, level);
 
 <*
  Write one chunk (length, type, data, CRC) to the start of `buf`.
@@ -90,16 +153,4 @@ fn char color_type_of(PixelFormat format) @private
 		case RGB: return chunks::COLOR_TYPE_RGB;
 		case RGBA: return chunks::COLOR_TYPE_RGBA;
 	}
-}
-
-// Prefix every row with filter type 0 (None).
-fn char[] add_filter_bytes(Allocator allocator, Image* img) @private
-{
-	sz row_bytes = (sz)img.width * img.bytes_per_pixel();
-	char[] filtered = alloc::new_array(allocator, char, (sz)img.height * (row_bytes + 1));
-	for (uint y = 0; y < img.height; y++)
-	{
-		filtered[(sz)y * (row_bytes + 1) + 1 : row_bytes] = img.pixels[(sz)y * row_bytes : row_bytes];
-	}
-	return filtered;
 }
